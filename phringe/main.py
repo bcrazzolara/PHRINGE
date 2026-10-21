@@ -17,6 +17,7 @@ from phringe.util.grid import get_meshgrid
 from phringe.util.memory import get_device, iter_time_slices
 from phringe.util.spectrum import get_blackbody_spectrum_si_units
 
+import sys
 
 class PHRINGE:
     """
@@ -227,10 +228,8 @@ class PHRINGE:
         # Single-mode étendue (A * Omega = lambda^2), same for the mirror andn pre-fiber environment terms.
         etendue = wavelengths ** 2
 
-        # Named electron_rate throughout even though it's a photon rate until the quantum
-        # efficiency multiplication below -- kept as one accumulator (rather than a separate
-        # photon_rate) so it lines up with dark_current, which is natively an electron rate.
-        electron_rate = torch.zeros_like(wavelengths)
+        # Thermal photon rate [ph/s] per wavelength bin; converted to electrons/s with the quantum efficiency below
+        photon_rate = torch.zeros_like(wavelengths)
 
         # Thermal noise of the mirror
         if instrument.mirror_temperature is not None:
@@ -240,13 +239,14 @@ class PHRINGE:
                     "are missing -- both are required to compute the mirror thermal contribution."
                 )
             sub_throughput = instrument.throughput / instrument.mirror_throughput
-            electron_rate = electron_rate + (
+            mirror_flux = (
                     instrument.mirror_emissivity
                     * sub_throughput
                     * get_blackbody_spectrum_si_units(instrument.mirror_temperature, wavelengths) # Nph / (m^2 s sr m)
                     * wavelength_widths
                     * etendue
             )
+            photon_rate = photon_rate + mirror_flux
 
         # Thermal noise of the instrument (pre-fiber environment)
         if instrument.instrument_temperature is not None:
@@ -257,13 +257,14 @@ class PHRINGE:
                     "pre-fiber environment's contribution."
                 )
             sub_throughput = (1 + instrument.throughput / instrument.mirror_throughput) / 2
-            electron_rate = electron_rate + (
+            instrument_flux = (
                     instrument.instrument_emissivity
                     * sub_throughput
                     * get_blackbody_spectrum_si_units(instrument.instrument_temperature, wavelengths) # Nph / (m^2 s sr m)
                     * wavelength_widths
                     * etendue
             )
+            photon_rate = photon_rate + instrument_flux
 
         # Thermal noise of the detector
         if instrument.detector_temperature is not None:
@@ -286,10 +287,10 @@ class PHRINGE:
             detector_area = instrument.pixel_size ** 2 * instrument.pixels_per_wavelength_bin
             detector_bb = get_blackbody_spectrum_si_units(instrument.detector_temperature, detector_wavelengths) # Nph / (m^2 s sr m)
             detector_flux = torch.pi * detector_area * torch.trapezoid(detector_bb, detector_wavelengths) # Nph / s
-            electron_rate = electron_rate + detector_flux
+            photon_rate = photon_rate + detector_flux
 
-        # Photon rate -> electron rate: from here on electron_rate is genuinely electrons/s,
-        electron_rate = electron_rate * instrument.quantum_efficiency
+        # Photon rate -> electron rate [e-/s]
+        electron_rate = photon_rate * instrument.quantum_efficiency
 
         # Dark current: purely electronic (already in e-/s, generated internal to the pixel),
         # unlike the terms above, it must NOT be multiplied by quantum efficiency or throughput. 
@@ -312,9 +313,10 @@ class PHRINGE:
                 n_bins_instrument = instrument._count_wavelength_bins(instrument.spectral_resolving_power_instrument)
                 n_bins_simulator = len(wavelengths)
                 resolution_correction = n_bins_instrument / n_bins_simulator
-            electron_rate = electron_rate + (
+            dark_current_flux = (
                     instrument.dark_current * instrument.pixels_per_wavelength_bin * resolution_correction
             )
+            electron_rate = electron_rate + dark_current_flux
 
         # Same per-wavelength value for every output (see docstring)
         thermal_counts = (
