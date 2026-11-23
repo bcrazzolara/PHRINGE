@@ -8,8 +8,8 @@ class BaseBeamCombiner:
 
 
 class SingleBracewell(BaseBeamCombiner):
-    catm = 1 / 2 * Matrix([[1, 1],
-                           [1, -1]])
+    catm = 1 / sqrt(2) * Matrix([[1, 1],
+                                 [1, -1]])
     kernels = Matrix([[0, 1]])
     sep_at_max_mod_eff = [0.606]
 
