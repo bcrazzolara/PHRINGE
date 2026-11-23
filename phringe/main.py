@@ -116,18 +116,25 @@ class PHRINGE:
 
     @torch.inference_mode()
     def _get_unbinned_counts(self) -> Tensor:
-        """Return the unbinned counts of shape of shape n_kernels x n_wavelengths x n_simulation_time_steps.
+        """Return the unbinned photoelectron counts of shape n_outputs x n_wavelengths x n_simulation_time_steps.
+
+        Flow:
+        1) photon rates [ph/s] of all sky sources + thermal photon rates [ph/s]
+        2) conversion to electron rate [e-/s] with quantum efficiency
+        3) addidition of dark current [e-/s] (flat over wavelength channels)
+        4) integration over the simulation time step [e-] -> one Poisson draw
 
         Returns
         -------
-            A tensor of shape n_kernels x n_wavelengths x n_simulation_time_steps containing the counts.
+            A tensor of shape n_outputs x n_wavelengths x n_simulation_time_steps containing the counts.
         """
         n_time_steps = len(self.simulation_time_steps)
         n_wavelengths = len(self._instrument.wavelength_bin_centers)
         n_out = self._instrument.number_of_outputs
         n_grid = self._grid_size
 
-        counts = torch.zeros((n_out, n_wavelengths, n_time_steps), device=self._device)
+        # Photon rate [ph/s] of all sky sources, accumulated over sources and time slices
+        photon_rate = torch.zeros((n_out, n_wavelengths, n_time_steps), device=self._device)
         modulation_period = torch.tensor(self._observation.modulation_period, device=self._device, dtype=torch.float32)
         nulling_baseline = torch.tensor(self.get_nulling_baseline(), device=self._device, dtype=torch.float32)
 
@@ -159,9 +166,9 @@ class PHRINGE:
                     it_high
                 )
 
-                # Calculate counts of shape (N_out x N_wavelengths x N_time_steps) for all time step slices
+                # Calculate the photon rate [ph/s] of shape (N_out x N_wavelengths x N_time_steps) for all time step slices
                 # Within torch.sum, the shape is (N_out x N_wavelengths x N_time_steps x N_pix x N_pix)
-                current_counts = (
+                current_rate = (
                     torch.sum(
                         self._instrument.get_response(
                             kernels=False,
@@ -177,59 +184,52 @@ class PHRINGE:
                         )
                         * sky_brightness_distribution
                         / normalization
-                        * self._simulation_time_step_size
                         * self._instrument.wavelength_bin_widths[None, :, None, None, None], dim=(3, 4)
                     )
                 )
+                photon_rate[:, :, it_low:it_high] += current_rate
 
-                # Add photon (Poisson) noise
-                if self._device != torch.device('mps'):
-                    current_counts = torch.poisson(current_counts)
-                else:
-                    current_counts = torch.poisson(current_counts.cpu()).to(self._device)
-                counts[:, :, it_low:it_high] += current_counts
+        # Add the thermal photon rate [ph/s] from independent, incoherent apertures 
+        photon_rate = photon_rate + sum(self._get_thermal_rates().values())[None, :, None]
 
-        # Add thermal noise 
-        thermal_counts = self._get_thermal_counts()
+        # Photon -> electron conversion (QE + dark current) for all signals at once [e-/s]
+        electron_rate = self._to_electron_rate(photon_rate)
+
+        # Integrate over the simulation time step [e-] and add photon (Poisson) noise once
+        counts = electron_rate * self._simulation_time_step_size
         if self._device != torch.device('mps'):
-            thermal_counts = torch.poisson(thermal_counts)
+            counts = torch.poisson(counts)
         else:
-            thermal_counts = torch.poisson(thermal_counts.cpu()).to(self._device)
-        counts += thermal_counts
+            counts = torch.poisson(counts.cpu()).to(self._device)
 
         return counts
 
-    def _get_thermal_counts(self) -> Tensor:
-        """Return the thermal background and dark current counts (mirror/OTA + pre-fiber
-        environment + detector thermal emission + dark current) 
+    def _get_thermal_rates(self) -> dict:
+        """Return the thermal photon rates [ph/s] per wavelength bin, split into their individual contributions:
+        mirror, pre-fiber instrument environment and detector thermal emission.
 
-        Unlike star/planet/local zodi/exozodi, none of this is sky light and should not be 
-        filtered by the instrument's spatially-varying response, so it's computed once here rather 
-        than as a BaseSource run through get_response(). Currently, every output receives the identical 
-        mirror/instrument leak: thermal emission from independent, incoherent apertures combined 
-        through a lossless (unitary) combiner matrix always contributes exactly "one aperture's 
-        worth" to every output, regardless of the number of apertures.
-
-        Currently constant in time but returns the full time-resolved shape. Returns all zeros if none 
-        of mirror_temperature/instrument_temperature/detector_temperature/dark_current are set on 
-        the instrument (the default), so existing configs are unaffected.
+        Unlike star/planet/local zodi/exozodi, none of this is sky light and it should not be
+        filtered by the instrument's spatially-varying response, so it's computed once here rather
+        than as a BaseSource run through get_response(). It is currently modeled constant in time. A contribution 
+        is all zeros if its parameters (mirror_temperature, instrument_temperature, detector_temperature) are 
+        not set on the instrument (the default)
 
         Returns
         -------
-        torch.Tensor
-            The thermal background counts of shape n_outputs x n_wavelengths x n_simulation_time_steps.
+        dict[str, torch.Tensor]
+            Keys 'mirror', 'instrument', 'detector'; each a tensor of shape n_wavelengths [ph/s].
         """
         instrument = self._instrument
-        n_out = instrument.number_of_outputs
-        n_time_steps = len(self.simulation_time_steps)
         wavelengths = instrument.wavelength_bin_centers
         wavelength_widths = instrument.wavelength_bin_widths
 
         # Single-mode étendue (A * Omega = lambda^2), same for the mirror andn pre-fiber environment terms.
         etendue = wavelengths ** 2
 
-        # Thermal photon rate [ph/s] per wavelength bin; converted to electrons/s with the quantum efficiency below
-        photon_rate = torch.zeros_like(wavelengths)
+        # Thermal photon rate [ph/s] per wavelength bin for each contribution
+        mirror_rate = torch.zeros_like(wavelengths)
+        instrument_rate = torch.zeros_like(wavelengths)
+        detector_rate = torch.zeros_like(wavelengths)
 
         # Thermal noise of the mirror
         if instrument.mirror_temperature is not None:
@@ -246,7 +246,7 @@ class PHRINGE:
                     * wavelength_widths
                     * etendue
             )
-            photon_rate = photon_rate + mirror_flux
+            mirror_rate = mirror_rate + mirror_flux
 
         # Thermal noise of the instrument (pre-fiber environment)
         if instrument.instrument_temperature is not None:
@@ -264,7 +264,7 @@ class PHRINGE:
                     * wavelength_widths
                     * etendue
             )
-            photon_rate = photon_rate + instrument_flux
+            instrument_rate = instrument_rate + instrument_flux
 
         # Thermal noise of the detector
         if instrument.detector_temperature is not None:
@@ -287,13 +287,30 @@ class PHRINGE:
             detector_area = instrument.pixel_size ** 2 * instrument.pixels_per_wavelength_bin
             detector_bb = get_blackbody_spectrum_si_units(instrument.detector_temperature, detector_wavelengths) # Nph / (m^2 s sr m)
             detector_flux = torch.pi * detector_area * torch.trapezoid(detector_bb, detector_wavelengths) # Nph / s
-            photon_rate = photon_rate + detector_flux
+            detector_rate = detector_rate + detector_flux
 
-        # Photon rate -> electron rate [e-/s]
-        electron_rate = photon_rate * instrument.quantum_efficiency
+        return {
+            'mirror': mirror_rate,
+            'instrument': instrument_rate,
+            'detector': detector_rate,
+        }
 
-        # Dark current: purely electronic (already in e-/s, generated internal to the pixel),
-        # unlike the terms above, it must NOT be multiplied by quantum efficiency or throughput. 
+    def _get_dark_current_rate(self) -> Tensor:
+        """Return the dark current electron rate [e-/s] per wavelength bin.
+
+        Zeros if dark_current is not set on the instrument. The dark current is purely electronic, so it is not
+        subject to quantum efficiency or throughput.
+
+        Returns
+        -------
+        torch.Tensor
+            The dark current rate of shape n_wavelengths [e-/s].
+        """
+        instrument = self._instrument
+        wavelengths = instrument.wavelength_bin_centers
+        dark_current_rate = torch.zeros_like(wavelengths)
+
+        # Already in e-/s, generated internal to the pixel: must NOT be multiplied by quantum efficiency or throughput.
         # Same flat value applied to every wavelength bin (pixels_per_wavelength_bin), for the same reason
         # as the detector thermal term
         if instrument.dark_current is not None:
@@ -316,14 +333,35 @@ class PHRINGE:
             dark_current_flux = (
                     instrument.dark_current * instrument.pixels_per_wavelength_bin * resolution_correction
             )
-            electron_rate = electron_rate + dark_current_flux
+            dark_current_rate = dark_current_rate + dark_current_flux
+        return dark_current_rate
 
-        # Same per-wavelength value for every output (see docstring)
-        thermal_counts = (
-                electron_rate[None, :, None].expand(n_out, -1, n_time_steps)
-                * self._simulation_time_step_size
-        )
-        return thermal_counts
+    def _to_electron_rate(self, photon_rate: Tensor, add_dark_current: bool = True) -> Tensor:
+        """Convert a photon rate to the electron rate measured by the detector and add the detector noise source.
+
+        Applies the quantum efficiency (photons -> electrons) and, optionally, adds the dark current.
+
+        Parameters
+        ----------
+        photon_rate : torch.Tensor
+            Photon rate [ph/s] of shape n_wavelengths or n_outputs x n_wavelengths x n_time_steps, e.g. one of the
+            entries of _get_thermal_rates, their sum, or the total (astro + thermal) photon rate.
+        add_dark_current : bool
+            Whether to add the dark current [e-/s]. Set to False when converting a single contribution that should
+            not carry the dark current.
+
+        Returns
+        -------
+        torch.Tensor
+            The electron rate [e-/s], same shape as photon_rate.
+        """
+        electron_rate = photon_rate * self._instrument.quantum_efficiency
+        if add_dark_current:
+            dark_current_rate = self._get_dark_current_rate()  # [e/s] per wavelength bin (n_wavelengths,)
+            if photon_rate.ndim == 3:  # n_outputs x n_wavelengths x n_time_steps
+                dark_current_rate = dark_current_rate[None, :, None]
+            electron_rate = electron_rate + dark_current_rate
+        return electron_rate
 
     def _prepare_perturbations(self, it_low: int, it_high: int) -> Tuple[
         Union[Tensor, None], Union[Tensor, None], Union[Tensor, None]]:
@@ -606,6 +644,7 @@ class PHRINGE:
             response_func = self._instrument._response_numpy
             n_elements = self._instrument.number_of_outputs
 
+        # photon rate
         response = np.concatenate([response_func[i](
             times,
             wavelength_bin_centers,
@@ -618,10 +657,13 @@ class PHRINGE:
             *[0 for _ in range(self._instrument.number_of_inputs)]
         ) for i in range(n_elements)])
 
+        # electron counts per wavelength bin (n_outputs x n_wavelengths x n_time_steps)
+        # consistent with get_counts
         counts = (response
                   * spectral_energy_distribution
                   * self._observation.detector_integration_time
                   * wavelength_bin_widths
+                  * self._instrument.quantum_efficiency
                   * factors[None, :, None, None, None]
                   )
         return counts[:, :, :, 0, 0]

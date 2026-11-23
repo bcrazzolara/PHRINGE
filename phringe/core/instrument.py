@@ -517,7 +517,7 @@ class Instrument(BaseEntity):
             phase = 2 * pi / self._sym_wavelength * (
                     self._sym_acm[0, k] * self._sym_alpha_coord + self._sym_acm[1, k] * self._sym_beta_coord) + \
                     self._sym_phase_pert[k]
-            # sqrt(pi) so that |E_k|^2 = pi * A_k^2 = effective collecting area (A_k = D/2 * sqrt(throughput * QE))
+            # sqrt(pi) so that |E_k|^2 = pi * A_k^2 = effective collecting area (A_k = D/2 * sqrt(throughput), QE is applied later in PHRINGE)
             common = self._sym_ampl[k] * sqrt(pi) * (self._sym_ampl_pert[k] + 1) * exp(I * phase)
             complex_ampl_x[k] = common * cos(
                 self._sym_pol_pert[k])  # cos(th[k] + pol_pert[k]) assuming th = 0 for all k
@@ -570,12 +570,15 @@ class Instrument(BaseEntity):
     def _get_amplitude(self) -> Tensor:
         """Return the amplitude of the instrument based on collecting area and throughput terms.
 
+        The quantum efficiency is deliberately not included here: the response yields photon rates, and the
+        photon-to-electron conversion (QE) is applied once for all signals in PHRINGE._to_electron_rate.
+
         Returns
         -------
         torch.Tensor
             The amplitude of the instrument.
         """
-        return self.aperture_diameter / 2 * np.sqrt(self.throughput * self.quantum_efficiency)
+        return self.aperture_diameter / 2 * np.sqrt(self.throughput)
 
     def _get_field_of_view(self) -> Tensor:
         """Return the field of view.
