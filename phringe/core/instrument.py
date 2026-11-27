@@ -94,6 +94,23 @@ class Instrument(BaseEntity):
     pixel_size: Union[str, float, Quantity] = None
     pixels_per_wavelength_bin: float = None
     dark_current: float = None
+    # Detector read noise [e- rms per pixel per read], added once per detector integration (DIT) and pixel AFTER the
+    # Poisson draw and the time binning (see PHRINGE.get_counts). None or 0: no read noise.
+    #
+    # Readout mode (see PHRINGE._get_ramp_parameters), all optional:
+    #  - none of detector_groups / detector_frames_per_group / detector_ramp_efficiency: the total accumulated charge is
+    #    read out once per DIT with correlated double sampling (read variance 2 * read_noise^2), signal and shot noise
+    #    over the whole DIT.
+    #  - detector_ramp_efficiency only: same, but signal and shot noise are integrated over eta * DIT (dead time).
+    #  - detector_groups (n) and detector_frames_per_group (m): up-the-ramp sampling. A DIT is a reset plus n groups of
+    #    m averaged frames; the slope is fitted over t_ramp = (n - 1) * t_group = eta * DIT with the default
+    #    eta = (n - 1) / (n + 1) (reset costs one group time). The group time t_group = DIT / (n + 1) and the frame time
+    #    t_frame = t_group / m follow from the DIT. Noise: Batalha et al. 2017 (PASP 129, 064501), Eq. 1.
+    #  - n, m and detector_ramp_efficiency: as above with a user-defined eta <= (n - 1) / (n + 1) (extra overhead).
+    read_noise: float = None
+    detector_groups: int = None
+    detector_frames_per_group: int = None
+    detector_ramp_efficiency: float = None
     # The real instrument's spectral resolving power (e.g. 100), independent of whatever
     # (possibly lower, for simulation speed) spectral_resolving_power this run actually uses --
     # used only to correct the dark current term for the resulting pixel-count mismatch. If

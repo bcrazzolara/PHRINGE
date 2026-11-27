@@ -122,7 +122,8 @@ class PHRINGE:
         1) photon rates [ph/s] of all sky sources + thermal photon rates [ph/s]
         2) conversion to electron rate [e-/s] with quantum efficiency
         3) addidition of dark current [e-/s] (flat over wavelength channels)
-        4) integration over the simulation time step [e-] -> one Poisson draw
+        4) integration over the simulation time step [e-], scaled by the ramp efficiency eta -> one Poisson draw (with
+           the shot-noise variance factor kappa of the ramp fit, see _get_ramp_parameters)
 
         Returns
         -------
@@ -195,14 +196,21 @@ class PHRINGE:
         # Photon -> electron conversion (QE + dark current) for all signals at once [e-/s]
         electron_rate = self._to_electron_rate(photon_rate)
 
-        # Integrate over the simulation time step [e-] and add photon (Poisson) noise once
-        counts = electron_rate * self._simulation_time_step_size
-        if self._device != torch.device('mps'):
-            counts = torch.poisson(counts)
-        else:
-            counts = torch.poisson(counts.cpu()).to(self._device)
+        # Integrate over the simulation time step [e-]. Only the fraction eta = t_ramp / t_DIT of every DIT is used to
+        # measure the signal (see _get_ramp_parameters), so the mean counts are eta * rate * dt.
+        ramp = self._get_ramp_parameters()
+        mean_counts = electron_rate * self._simulation_time_step_size * ramp['eta']
 
-        return counts
+        # Photon (Poisson) noise, once. The ramp fit estimates the shot noise with variance kappa * mean instead of mean
+        # draw from a Poisson with mean / kappa and scale by kappa (mean unchanged, variance kappa * mean).
+        kappa = ramp['kappa']
+        scaled_mean = mean_counts / kappa
+        if self._device != torch.device('mps'):
+            counts = torch.poisson(scaled_mean)
+        else:
+            counts = torch.poisson(scaled_mean.cpu()).to(self._device)
+
+        return counts * kappa
 
     def _get_thermal_rates(self) -> dict:
         """Return the thermal photon rates [ph/s] per wavelength bin, split into their individual contributions:
@@ -325,16 +333,90 @@ class PHRINGE:
             # n_bins_instrument / n_bins_simulator (preserves the true total dark current across the 
             # whole band). If spectral_resolving_power_instrument isn't set, no correction is 
             # applied (simulator resolving power is assumed to already be the real one).
-            resolution_correction = 1.0
-            if instrument.spectral_resolving_power_instrument is not None:
-                n_bins_instrument = instrument._count_wavelength_bins(instrument.spectral_resolving_power_instrument)
-                n_bins_simulator = len(wavelengths)
-                resolution_correction = n_bins_instrument / n_bins_simulator
-            dark_current_flux = (
-                    instrument.dark_current * instrument.pixels_per_wavelength_bin * resolution_correction
-            )
+            dark_current_flux = instrument.dark_current * self._get_pixels_per_wavelength_bin()
             dark_current_rate = dark_current_rate + dark_current_flux
         return dark_current_rate
+
+    def _get_pixels_per_wavelength_bin(self) -> float:
+        """Return the number of detector pixels per simulated wavelength bin (resolution corrected).
+
+        If the simulator uses a lower spectral resolving power than the real instrument
+        (spectral_resolving_power_instrument), each simulator bin spans the range of several real (narrower) bins, so
+        the pixel count is scaled by n_bins_instrument / n_bins_simulator. Shared by dark current and read noise.
+        """
+        instrument = self._instrument
+        if instrument.pixels_per_wavelength_bin is None:
+            raise ValueError("pixels_per_wavelength_bin is required to compute the number of pixels.")
+        resolution_correction = 1.0
+        if instrument.spectral_resolving_power_instrument is not None:
+            n_bins_instrument = instrument._count_wavelength_bins(instrument.spectral_resolving_power_instrument)
+            n_bins_simulator = len(instrument.wavelength_bin_centers)
+            resolution_correction = n_bins_instrument / n_bins_simulator
+        return instrument.pixels_per_wavelength_bin * resolution_correction
+
+    def _get_ramp_parameters(self) -> dict:
+        """Return the readout (up-the-ramp) parameters of one detector integration (DIT).
+
+        A DIT is a reset followed by n groups of m averaged frames. The signal is the least-squares slope of the ramp,
+        which measures the electrons accumulated over t_ramp = (n - 1) * t_group = eta * t_DIT. Signal and shot noise
+        are therefore computed over t_ramp, not over the whole DIT. The variance of the electrons accumulated over
+        t_ramp is (Batalha et al. 2017, PASP 129, 064501, Eq. 1)
+
+            var = 12 (n - 1) / (m n (n + 1)) * sigma_read^2                       (read noise)
+                + 6 (n^2 + 1) / (5 n (n + 1)) * (n - 1) t_g * f                   (shot noise)
+                - 2 (m^2 - 1) (n - 1) / (m n (n + 1)) * t_f * f                   (frame averaging),
+
+        with f the total electron rate. The shot-noise terms describe the same photons as the Poisson draw, but the
+        slope fit estimates them less efficiently: they equal kappa * f * t_ramp with
+
+            kappa = 6 (n^2 + 1) / (5 n (n + 1)) - 2 (m^2 - 1) / (m^2 n (n + 1)).
+
+        Modes (n = detector_groups, m = detector_frames_per_group, eta = detector_ramp_efficiency, all optional):
+          - none given: eta = 1, kappa = 1, read variance 2 sigma_read^2 per pixel (correlated double sampling).
+          - eta only (0 < eta <= 1): as above, signal and shot noise over eta * t_DIT.
+          - n and m: eta = (n - 1) / (n + 1) (reset costs one group time), t_g = t_DIT / (n + 1), t_f = t_g / m.
+          - n, m and eta: user eta <= (n - 1) / (n + 1) (extra overhead), t_g = eta * t_DIT / (n - 1), t_f = t_g / m.
+
+        Returns
+        -------
+        dict
+            eta, kappa, read_variance (e-^2 per output and wavelength bin, summed over the pixels of the bin, 0 if
+            read_noise is not set), and, for up-the-ramp sampling, n, m, t_group, t_frame, t_ramp (otherwise None).
+        """
+        instrument = self._instrument
+        n, m = instrument.detector_groups, instrument.detector_frames_per_group
+        eta_user = instrument.detector_ramp_efficiency
+        t_dit = float(self._observation.detector_integration_time)
+
+        if (n is None) != (m is None):
+            raise ValueError("detector_groups and detector_frames_per_group must be set together (or both left unset).")
+        if eta_user is not None and not 0 < eta_user <= 1:
+            raise ValueError(f"detector_ramp_efficiency must be in (0, 1], got {eta_user}.")
+
+        read_noise_sq = float(instrument.read_noise) ** 2 if instrument.read_noise else 0.0
+        n_pix = self._get_pixels_per_wavelength_bin() if read_noise_sq > 0 else 0.0
+
+        if n is None:  # no up-the-ramp sampling: correlated double sampling
+            return dict(eta=1.0 if eta_user is None else float(eta_user), kappa=1.0,
+                        read_variance=2.0 * read_noise_sq * n_pix,
+                        n=None, m=None, t_group=None, t_frame=None, t_ramp=None)
+
+        if int(n) != n or int(m) != m or n < 2 or m < 1:
+            raise ValueError(f"detector_groups must be an integer >= 2 and detector_frames_per_group an integer >= 1, "
+                             f"got n={n}, m={m}.")
+        n, m = int(n), int(m)
+        eta_max = (n - 1) / (n + 1)  # reset costs one group time
+        eta = eta_max if eta_user is None else float(eta_user)
+
+        t_ramp = eta * t_dit
+        t_g = t_ramp / (n - 1)
+        t_f = t_g / m
+        # Shot-noise terms of Eq. 1 (Batalha et al. 2017) divided by f * t_ramp: kappa * f * t_ramp = term 2 + term 3
+        kappa = (6 * (n ** 2 + 1) / (5 * n * (n + 1)) * (n - 1) * t_g
+                 - 2 * (m ** 2 - 1) * (n - 1) / (m * n * (n + 1)) * t_f) / t_ramp
+        read_variance = n_pix * 12 * (n - 1) / (m * n * (n + 1)) * read_noise_sq
+        return dict(eta=eta, kappa=kappa, read_variance=read_variance,
+                    n=n, m=m, t_group=t_g, t_frame=t_f, t_ramp=t_ramp)
 
     def _to_electron_rate(self, photon_rate: Tensor, add_dark_current: bool = True) -> Tensor:
         """Convert a photon rate to the electron rate measured by the detector and add the detector noise source.
@@ -427,24 +509,23 @@ class PHRINGE:
         counts_unbinned = self._get_unbinned_counts()
         binning_factor = int(round(len(self.simulation_time_steps) / len(self.detector_time_steps), 0))
 
-        if kernels:
-            kernels_torch = torch.tensor(self._instrument.kernels.tolist(), dtype=torch.float32, device=self._device)
-            counts_unbinned = torch.einsum('ij, jkl -> ikl', kernels_torch, counts_unbinned)
-
-        # return torch.asarray(
-        #     block_reduce(
-        #         counts_unbinned.cpu().numpy(),
-        #         (1, 1, binning_factor),
-        #         np.sum
-        #     ),
-        #     dtype=torch.float32,
-        #     device=self._device
-        # )
+        # Sum the simulation steps into detector integration times (DITs)
         b = binning_factor
         t = counts_unbinned.shape[2]
         t_trimmed = (t // b) * b
-        return counts_unbinned[:, :, :t_trimmed].reshape(counts_unbinned.shape[0], counts_unbinned.shape[1], -1, b).sum(
-            -1)
+        counts = counts_unbinned[:, :, :t_trimmed].reshape(counts_unbinned.shape[0], counts_unbinned.shape[1], -1, b).sum(-1)
+
+        # Read noise: Gaussian, independent per output, wavelength bin and DIT. It belongs to the detector frame, so it
+        # is added once per DIT AFTER the binning (adding it per simulation step would inflate it by the binning factor)
+        read_noise_var = self._get_ramp_parameters()['read_variance']
+        if read_noise_var > 0:
+            counts = counts + torch.randn_like(counts) * read_noise_var ** 0.5
+
+        # The kernels are linear, so combining the binned outputs gives the same result as binning the kernels
+        if kernels:
+            kernels_torch = torch.tensor(self._instrument.kernels.tolist(), dtype=torch.float32, device=self._device)
+            counts = torch.einsum('ij, jkl -> ikl', kernels_torch, counts)
+        return counts
 
     def get_field_of_view(self) -> Tensor:
         """Return the field of view.
@@ -664,6 +745,7 @@ class PHRINGE:
                   * self._observation.detector_integration_time
                   * wavelength_bin_widths
                   * self._instrument.quantum_efficiency
+                  * self._get_ramp_parameters()['eta']  # signal is accumulated over t_ramp = eta * t_DIT
                   * factors[None, :, None, None, None]
                   )
         return counts[:, :, :, 0, 0]
