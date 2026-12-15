@@ -581,7 +581,7 @@ class Instrument(BaseEntity):
         return self.aperture_diameter / 2 * np.sqrt(self.throughput)
 
     def _get_field_of_view(self) -> Tensor:
-        """Return the field of view.
+        """Return the field of view (2 * lambda / D, i.e. twice the diffraction-limited FoV; the single-mode fibre taper exp(-pi^2 theta^2 D^2 / lambda^2) is ~5e-5 at its edge).
 
         Returns
         -------
@@ -589,7 +589,7 @@ class Instrument(BaseEntity):
             Fields of view for all wavelength bins.
 
         """
-        return self.wavelength_bin_centers / self.aperture_diameter
+        return 2 * self.wavelength_bin_centers / self.aperture_diameter
 
     def _get_wavelength_bins(self) -> Tuple[Tensor, Tensor]:
         """Return the wavelength bin centers and widths. The wavelength bin widths are calculated starting from the
